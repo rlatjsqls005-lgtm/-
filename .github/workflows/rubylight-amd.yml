@@ -24,8 +24,10 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = bb70528fdb58789902290ba56a3cc87d0e90a965
-          git -c core.whitespace=nowarn apply --check amd-build/rubylight-amd/changes.patch
-          git apply amd-build/rubylight-amd/changes.patch
+          git -C amd-build show HEAD:rubylight-amd/changes.patch > "$RUNNER_TEMP/amd.patch"
+          git apply --cached --check "$RUNNER_TEMP/amd.patch"
+          git apply --cached "$RUNNER_TEMP/amd.patch"
+          git checkout-index --all --force
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
         id: msys
         with:

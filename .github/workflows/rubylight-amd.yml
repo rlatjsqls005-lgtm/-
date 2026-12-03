@@ -1,0 +1,139 @@
+name: Rubylight AMD Windows installer
+on:
+  push:
+    branches: [build/rubylight-7.1.2-amd]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: '-Clink-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: RamazanKara/Rubylight
+          ref: 95a8f98efe7f747cf479b23e5b786f77018e01a9
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: amd-build
+          persist-credentials: false
+      - name: Apply verified AMD patch
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 95a8f98efe7f747cf479b23e5b786f77018e01a9
+          git -C amd-build show HEAD:rubylight-amd/changes.patch > "$RUNNER_TEMP/amd.patch"
+          git apply --cached --check "$RUNNER_TEMP/amd.patch"
+          git apply --cached "$RUNNER_TEMP/amd.patch"
+          git checkout-index --all --force
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        id: msys
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-nasm
+            make
+      - name: Rust toolchains
+        run: |
+          rustup toolchain install 1.98.1-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.98.1-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The display and virtual gamepad drivers' own workspaces (rust/drivers/rubylight-vdisplay, rubylight-vgamepad).
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # The drivers build against the Windows Driver Kit (IddCx stub,
+      # VhfUm.lib, stampinf, Inf2Cat); installed only when the image lacks it.
+      - name: Windows Driver Kit
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $ready = { (Test-Path "$kits\Lib\*\um\x64\iddcx\*\IddCxStub.lib") -and (Test-Path "$kits\Lib\*\um\x64\VhfUm.lib") -and (Test-Path "$kits\bin\*\x86\Inf2Cat.exe") -and (Test-Path "$kits\bin\*\x64\stampinf.exe") }
+          if (& $ready) { Get-ChildItem "$kits\Lib\*\um\x64\iddcx" -Directory | ForEach-Object FullName; exit 0 }
+          winget install --id Microsoft.WindowsWDK.10.0.26100 --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if (!(& $ready)) { throw 'The Windows Driver Kit is still missing after installing it' }
+      # The package's web console build needs Vite 7's Node.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rust/web/package-lock.json
+      # The release list the package takes the previous release's service from
+      # (rust/release/previous_service.py), read here so that the build itself
+      # holds no token.
+      - name: List releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $raw = gh api --paginate --slurp "repos/RamazanKara/Rubylight/releases?per_page=100"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $raw | python -c "import json, sys; pages = json.load(sys.stdin.buffer); json.dump([r for p in pages for r in p if not r.get('prerelease') or any(a.get('name', '').endswith('-windows-x64.zip') for a in r.get('assets', []))], open(sys.argv[1], 'w', encoding='utf-8'))" "$env:RUNNER_TEMP\releases.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "BUTTERPOLLO_RELEASES_JSON=$env:RUNNER_TEMP\releases.json" >> $env:GITHUB_ENV
+      - name: Build and package Rust
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          .\rust\build.ps1 -MsysRoot '${{ steps.msys.outputs.msys2-location }}' -FetchDependencies -Stage Build -Package -TargetDirectory "$env:RUNNER_TEMP\butterpollo-rust-target"
+      # SignPath signs a file only when its version information names
+      # Rubylight and the release; every build checks that it would.
+      - name: Check release binary metadata
+        run: |
+          $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          .\rust\release\sign-artifacts.ps1 -Phase CheckMetadata -TargetDirectory "$env:RUNNER_TEMP\butterpollo-rust-target" -Version $version
+      - name: Collect installer
+        run: |
+          $files = @(Get-ChildItem "$env:RUNNER_TEMP/butterpollo-rust-target/butterpollo-setup-*.exe")
+          if ($files.Count -ne 1) { throw "Expected one setup executable" }
+          $dst = "$env:RUNNER_TEMP/Rubylight-7.1.2-AMD-Setup-x64.exe"
+          Copy-Item $files[0].FullName $dst
+          Get-FileHash $dst
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Rubylight-7.1.2-AMD-Setup-x64
+          path: ${{ runner.temp }}/Rubylight-7.1.2-AMD-Setup-x64.exe
+          if-no-files-found: error
+  tests:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: RamazanKara/Rubylight
+          ref: 95a8f98efe7f747cf479b23e5b786f77018e01a9
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: amd-build
+          persist-credentials: false
+      - name: Apply verified AMD patch
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 95a8f98efe7f747cf479b23e5b786f77018e01a9
+          git -C amd-build show HEAD:rubylight-amd/changes.patch > "$RUNNER_TEMP/amd.patch"
+          git apply --cached --check "$RUNNER_TEMP/amd.patch"
+          git apply --cached "$RUNNER_TEMP/amd.patch"
+          git checkout-index --all --force
+      - name: Install Windows test toolchain
+        run: rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+      - name: Test session, settings and media policy
+        run: cargo +1.98.1-x86_64-pc-windows-msvc test --locked -p butterpollo-session -p butterpollo-media-policy -p butterpollo-config
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+      - name: Test web console
+        working-directory: rust/web
+        run: |
+          npm ci --no-audit --no-fund
+          node --test "*.test.mjs"

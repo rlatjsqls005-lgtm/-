@@ -1,0 +1,579 @@
+diff --git a/rust/core/media-policy/src/link_rate/signal.rs b/rust/core/media-policy/src/link_rate/signal.rs
+index 62ace41..812a153 100644
+--- a/rust/core/media-policy/src/link_rate/signal.rs
++++ b/rust/core/media-policy/src/link_rate/signal.rs
+@@ -197,6 +197,15 @@ impl LinkRate {
+             .is_some_and(|at| now.saturating_duration_since(at) < PING_FRESH)
+     }
+ 
++    pub fn spare_parity_allowed(&self, now: Instant) -> bool {
++        self.state == State::Full
++            && self.ping_fresh(now)
++            && !self.rtt.is_zero()
++            && self.rtt_floor().is_some()
++            && !self.rtt_elevated()
++            && self.queue_excess_now() < Duration::from_millis(5)
++    }
++
+     pub(super) fn rtt_elevated(&self) -> bool {
+         !self.rtt.is_zero()
+             && self
+diff --git a/rust/core/media-policy/src/stream_preset.rs b/rust/core/media-policy/src/stream_preset.rs
+index a18642a..c4cfad3 100644
+--- a/rust/core/media-policy/src/stream_preset.rs
++++ b/rust/core/media-policy/src/stream_preset.rs
+@@ -107,7 +107,9 @@ pub fn check_overrides(overrides: &serde_json::Value) -> anyhow::Result<()> {
+     match value {
+         serde_json::Value::Null => Ok(()),
+         serde_json::Value::String(name) if name.is_empty() || valid(name) => Ok(()),
+-        _ => anyhow::bail!("stream_preset must be lowest_latency, balanced or reference"),
++        _ => anyhow::bail!(
++            "stream_preset must be lowest_latency, balanced, amd_optimized or reference"
++        ),
+     }
+ }
+ 
+diff --git a/rust/core/media-policy/src/stream_preset/tests.rs b/rust/core/media-policy/src/stream_preset/tests.rs
+index eb57c5f..7011ae2 100644
+--- a/rust/core/media-policy/src/stream_preset/tests.rs
++++ b/rust/core/media-policy/src/stream_preset/tests.rs
+@@ -17,7 +17,10 @@ fn the_table_covers_only_overridable_settings_and_lists_only_covered_ones() {
+     assert_eq!(table.setting, SETTING);
+     assert!(butterpollo_config::config::override_allowed(SETTING));
+     let ids: Vec<_> = table.presets.iter().map(|p| p.id.as_str()).collect();
+-    assert_eq!(ids, ["lowest_latency", "balanced", "reference"]);
++    assert_eq!(
++        ids,
++        ["lowest_latency", "balanced", "amd_optimized", "reference"]
++    );
+     for covered in &table.covered {
+         assert!(
+             butterpollo_config::config::override_allowed(&covered.key),
+@@ -249,6 +252,11 @@ fn every_amf_setting_a_preset_fills_has_its_nvenc_counterpart() {
+     // AMF setting and value -> NVENC setting and value, as docs/configuration.md lists them.
+     let counterparts = [("amd_quality", "speed", "nvenc_preset", "1")];
+     for preset in &table().presets {
++        if preset.id == "amd_optimized" {
++            assert_eq!(preset.settings.len(), 1);
++            assert_eq!(preset.settings["amd_quality"], "balanced");
++            continue;
++        }
+         let amd = preset.settings.keys().filter(|k| k.starts_with("amd_"));
+         let nvenc = preset.settings.keys().filter(|k| k.starts_with("nvenc_"));
+         assert_eq!(amd.count(), nvenc.count(), "{}", preset.id);
+diff --git a/rust/core/media-policy/src/stream_presets.json b/rust/core/media-policy/src/stream_presets.json
+index d84e058..02f256c 100644
+--- a/rust/core/media-policy/src/stream_presets.json
++++ b/rust/core/media-policy/src/stream_presets.json
+@@ -26,6 +26,15 @@
+       "settings": {},
+       "evidence": {}
+     },
++    {
++      "id": "amd_optimized",
++      "label": "AMD optimized",
++      "description": "AMF balanced encoding with low-latency frame handling. With automatic client FEC, verified parity savings can fund picture detail on a stable link.",
++      "settings": {"amd_quality": "balanced"},
++      "evidence": {
++        "amd_quality": "Experimental balanced AMF choice; see rust/PERFORMANCE.md for measured speed and quality tradeoffs on other Radeon hardware."
++      }
++    },
+     {
+       "id": "reference",
+       "label": "Reference quality",
+diff --git a/rust/core/session/src/config_ext.rs b/rust/core/session/src/config_ext.rs
+index cce090f..299e1d6 100644
+--- a/rust/core/session/src/config_ext.rs
++++ b/rust/core/session/src/config_ext.rs
+@@ -39,7 +39,7 @@ impl ConfigExt for Config {
+             if changed(stream_preset::SETTING)
+                 && !stream_preset::valid(next.get(stream_preset::SETTING, ""))
+             {
+-                bail!("stream_preset must be lowest_latency, balanced or reference");
++                bail!("stream_preset must be lowest_latency, balanced, amd_optimized or reference");
+             }
+             if changed(crate::nucleus::mode::KEY) {
+                 crate::nucleus::mode::parse(&next.values[crate::nucleus::mode::KEY])
+diff --git a/rust/core/session/src/session.rs b/rust/core/session/src/session.rs
+index 196119c..6e1d60c 100644
+--- a/rust/core/session/src/session.rs
++++ b/rust/core/session/src/session.rs
+@@ -19,6 +19,7 @@ mod hdr;
+ mod launch;
+ mod link;
+ mod pacing;
++mod parity_credit;
+ mod registry;
+ mod stats;
+ mod warnings;
+@@ -254,6 +255,8 @@ pub struct Session<P = (), A = ()> {
+     whole_payload_cache: std::sync::Mutex<Option<fec::WholePayloadCache>>,
+     /// Whether the encoder's bitrate leaves room for the client-chosen FEC
+     /// share in `fec_split`, latched at the last fence; see [`Self::encoder_bitrate`].
++    parity_limit: AtomicU32,
++    parity_credit: std::sync::Mutex<parity_credit::Credit>,
+     fec_split_on: AtomicBool,
+     fec_split: AtomicU32,
+     /// The host's FEC share that is inside `bitrate`, which the split puts
+@@ -396,6 +399,8 @@ impl<P, A> Session<P, A> {
+             fec_revision: AtomicU64::new(1),
+             last_fec_report_at: Default::default(),
+             whole_payload_cache: Default::default(),
++            parity_limit: AtomicU32::new(0),
++            parity_credit: Default::default(),
+             fec_split_on: AtomicBool::new(false),
+             fec_split: AtomicU32::new(0),
+             fec_split_launch: AtomicU32::new(launch_share),
+@@ -495,6 +500,7 @@ impl<P, A> Session<P, A> {
+         {
+             let mut loss = self.keyframe_loss.lock().unwrap();
+             self.path_epoch.fetch_add(1, Ordering::AcqRel);
++            self.clear_parity_credit();
+             let reports_losses = loss.reports_losses();
+             *loss = butterpollo_media_policy::keyframe_loss::KeyframeLoss::new(loss.enabled());
+             loss.set_reports_losses(reports_losses);
+@@ -628,7 +634,24 @@ impl<P, A> Session<P, A> {
+             full => full,
+         };
+         let budget = (u64::from(full) * 100 / (100 - launch)).min(u64::from(u32::MAX));
+-        fec_split_kbps(budget as u32, share).min(full).min(bitrate)
++        let split = fec_split_kbps(budget as u32, share);
++        let ordinary = split.min(full).min(bitrate);
++        if self.parity_limit.load(Ordering::Relaxed) == 0
++            || ordinary != bitrate
++            || self.client_bitrate_owned.load(Ordering::Acquire)
++            || self.fec_split_full.load(Ordering::Acquire) != 0
++            || bitrate != self.config.bitrate_kbps
++            || share >= launch as u32
++            || fence
++        {
++            return ordinary;
++        }
++        self.parity_credit
++            .lock()
++            .unwrap()
++            .target(Instant::now(), ordinary)
++            .min(split)
++            .min(self.parity_limit.load(Ordering::Acquire).max(ordinary))
+     }
+     /// Writes the bitrate the link-rate or congestion controller wants: their cut, with
+     /// the bitrate from before it as `full`, or that bitrate again (`fec_split_full`). The
+diff --git a/rust/core/session/src/session/fec.rs b/rust/core/session/src/session/fec.rs
+index c0ed8ca..b080e34 100644
+--- a/rust/core/session/src/session/fec.rs
++++ b/rust/core/session/src/session/fec.rs
+@@ -41,6 +41,7 @@ impl<P, A> Session<P, A> {
+                     block,
+                     butterpollo_media_policy::performance::Block::Unrecoverable
+                 ) {
++                    self.clear_parity_credit();
+                     let latched =
+                         loss.unrecoverable(frame, last_sent.unwrap(), period, Instant::now());
+                     let ignored = loss.take_ignored();
+@@ -144,6 +145,7 @@ impl<P, A> Session<P, A> {
+     {
+         let report = butterpollo_media_policy::statistical_fec::FecReport::decode(payload)
+             .ok_or_else(|| format!("malformed ({} bytes)", payload.len()))?;
++        let epoch = self.path_epoch.load(Ordering::Acquire);
+         let (first, pending) = {
+             let mut client = self.client_fec.lock().unwrap();
+             let Some(fec) = client.as_mut() else {
+@@ -170,6 +172,7 @@ impl<P, A> Session<P, A> {
+         self.fec_percent.store(percent as u32, Ordering::Release);
+         drop(client);
+         self.follow_fec_report(first);
++        self.update_parity_credit(now, epoch, &report);
+         Ok((report, true))
+     }
+     /// Data shards of an average frame at the current bitrate: statistical
+diff --git a/rust/core/session/src/session/parity_credit.rs b/rust/core/session/src/session/parity_credit.rs
+new file mode 100644
+index 0000000..b889ba8
+--- /dev/null
++++ b/rust/core/session/src/session/parity_credit.rs
+@@ -0,0 +1,172 @@
++//! Reuse part of verified parity savings after consecutive clean receiver reports.
++use super::*;
++use butterpollo_media_policy::{
++    adaptive_bitrate::WireBudget, packet::VideoPacketizer, statistical_fec::FecReport,
++};
++
++#[derive(Default)]
++pub(super) struct Credit {
++    last: Option<Instant>,
++    clean: Duration,
++    saved_bytes: i64,
++    video_wire_bytes: u64,
++    bonus_kbps: u32,
++}
++
++impl Credit {
++    fn note(&mut self, saved: i64, wire: u64) {
++        self.saved_bytes = self.saved_bytes.saturating_add(saved);
++        self.video_wire_bytes = self.video_wire_bytes.saturating_add(wire);
++    }
++
++    fn observe(&mut self, now: Instant, allowed: bool, wire_cap_bps: u64, base: u32) {
++        let elapsed = self.last.map(|at| now.saturating_duration_since(at));
++        let saved = std::mem::take(&mut self.saved_bytes).max(0) as u64;
++        let sent = std::mem::take(&mut self.video_wire_bytes);
++        self.last = Some(now);
++        let Some(dt) = elapsed.filter(|dt| {
++            allowed
++                && sent > 0
++                && *dt >= Duration::from_millis(250)
++                && *dt <= Duration::from_secs(2)
++        }) else {
++            self.bonus_kbps = 0;
++            self.clean = Duration::ZERO;
++            return;
++        };
++        self.clean = self.clean.saturating_add(dt);
++        let ms = dt.as_millis() as u64;
++        if self.clean < Duration::from_secs(5) || sent.saturating_mul(8000) / ms > wire_cap_bps {
++            self.bonus_kbps = 0;
++            return;
++        }
++        // Keep half of the useful bytes as headroom for frame-size variation.
++        let room_kbps = wire_cap_bps.saturating_sub(sent.saturating_mul(8000) / ms) / 1000;
++        let earned = (saved.saturating_mul(4) / ms)
++            .min(u64::from(self.bonus_kbps) + room_kbps / 2)
++            .min(u64::from(base / 10)) as u32;
++        self.bonus_kbps = earned.min(self.bonus_kbps.saturating_add((base / 100).max(1)));
++    }
++
++    pub(super) fn target(&self, now: Instant, base: u32) -> u32 {
++        if self
++            .last
++            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(2))
++        {
++            base.saturating_add(self.bonus_kbps)
++        } else {
++            base
++        }
++    }
++}
++
++impl<P, A> Session<P, A> {
++    pub fn configure_parity_credit(&self, limit: u32) {
++        self.clear_parity_credit();
++        self.parity_limit.store(limit, Ordering::Release);
++    }
++
++    pub fn parity_credit_enabled(&self) -> bool {
++        self.parity_limit.load(Ordering::Acquire) > 0
++    }
++
++    pub fn clear_parity_credit(&self) {
++        if self.parity_credit_enabled() {
++            *self.parity_credit.lock().unwrap() = Credit::default();
++        }
++    }
++
++    pub fn note_parity_frame(
++        &self,
++        packetizer: &VideoPacketizer,
++        bytes: usize,
++        packets: usize,
++        wire: u64,
++        eligible: bool,
++    ) {
++        let mut saved = 0;
++        if eligible && packetizer.packet_size > 16 {
++            let mut reference = packetizer.clone();
++            reference.fec_percent = usize::from(self.config.launch_fec.min(80));
++            let baseline: usize = reference
++                .conventional_plan(bytes)
++                .layout
++                .iter()
++                .map(|(d, p)| d + p)
++                .sum();
++            // Only useful data bytes per freed packet, never IP, encryption or audio overhead.
++            saved = (baseline as i64 - packets as i64) * (packetizer.packet_size - 16) as i64;
++        }
++        self.parity_credit.lock().unwrap().note(saved, wire);
++    }
++
++    pub(super) fn update_parity_credit(&self, now: Instant, epoch: u64, report: &FecReport) {
++        if !self.parity_credit_enabled() {
++            return;
++        }
++        let base = self.config.bitrate_kbps;
++        let allowed = self.encoder.read().unwrap().as_str() == "amf"
++            && report.data_shards > 0
++            && report.missing_shards == 0
++            && report.unrecovered_blocks == 0
++            && !self.client_bitrate_owned.load(Ordering::Acquire)
++            && self.fec_split_full.load(Ordering::Acquire) == 0
++            && self.bitrate.load(Ordering::Acquire) == base
++            && self
++                .link_rate
++                .lock()
++                .unwrap()
++                .rate
++                .spare_parity_allowed(now);
++        let budget = WireBudget::of(&self.config);
++        let stream_cap = self
++            .config
++            .configured_bitrate_kbps
++            .min(self.parity_limit.load(Ordering::Acquire));
++        let video_cap = (u64::from(stream_cap) * 1000).saturating_sub(budget.audio_bps);
++        let cap = budget
++            .video_bps(
++                base,
++                usize::from(self.config.launch_fec.min(80)),
++                self.stream_mode().period(),
++            )
++            .min(video_cap);
++        let mut credit = self.parity_credit.lock().unwrap();
++        if self.path_epoch.load(Ordering::Acquire) == epoch {
++            credit.observe(now, allowed, cap, base);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn clean_verified_savings_ramp_and_expire_or_revoke() {
++        let start = Instant::now();
++        let mut c = Credit::default();
++        for i in 0..=10 {
++            c.note(25_000, 500_000);
++            c.observe(start + Duration::from_secs(i), true, 5_000_000, 5000);
++        }
++        assert_eq!(c.target(start + Duration::from_secs(10), 5000), 5100);
++        assert_eq!(c.target(start + Duration::from_secs(13), 5000), 5000);
++        c.note(25_000, 700_000);
++        c.observe(start + Duration::from_secs(11), true, 5_000_000, 5000);
++        assert_eq!(c.bonus_kbps, 0);
++        c.note(25_000, 500_000);
++        c.observe(start + Duration::from_secs(12), false, 5_000_000, 5000);
++        assert_eq!(c.clean, Duration::ZERO);
++    }
++
++    #[test]
++    fn no_freed_packets_means_no_extra_bitrate() {
++        let now = Instant::now();
++        let mut c = Credit::default();
++        for i in 0..20 {
++            c.note(0, 100_000);
++            c.observe(now + Duration::from_secs(i), true, 5_000_000, 2000);
++        }
++        assert_eq!(c.bonus_kbps, 0);
++    }
++}
+diff --git a/rust/core/session/src/session/tests/fec.rs b/rust/core/session/src/session/tests/fec.rs
+index c71a3e0..c5a0b4c 100644
+--- a/rust/core/session/src/session/tests/fec.rs
++++ b/rust/core/session/src/session/tests/fec.rs
+@@ -521,3 +521,62 @@ fn host_fec_stays_fixed_across_status_reports_and_ticks() {
+     assert_eq!(s.info()["fec_percent"], 20);
+     assert_eq!(s.info()["performance"]["fec_unrecoverable_frames"], 1);
+ }
++
++#[test]
++fn amd_stream_reuses_packetized_savings_and_drops_credit_on_roam() {
++    use butterpollo_media_policy::{
++        extensions::FecChoice, packet::VideoPacketizer, statistical_fec::FecReport,
++    };
++    let mut stream = Negotiated {
++        configured_bitrate_kbps: 5000,
++        packet_size: 1024,
++        min_fec: 0,
++        fps: 60,
++        ..Default::default()
++    };
++    butterpollo_media_policy::stream_policy::apply(
++        &mut stream,
++        60_000,
++        &butterpollo_config::config::Config::default(),
++    );
++    let base = stream.bitrate_kbps;
++    let s = Session::new(launch("amd-fec", Role::Stream), stream);
++    *s.encoder.write().unwrap() = "amf".into();
++    s.configure_fec_choice(FecChoice::Auto, 20, 50);
++    s.configure_link_rate(true, 0);
++    s.configure_parity_credit(base + 30);
++    let wire = VideoPacketizer {
++        packet_size: 1024,
++        fec_percent: 10,
++        min_fec: 0,
++        frame: 0,
++        sequence: 0,
++        iv_counter: 0,
++        key: None,
++    };
++    let bytes = 10_000;
++    let count = wire.block_layout(bytes).iter().map(|(d, p)| d + p).sum();
++    let start = Instant::now();
++    for seq in 0..8 {
++        let now = start + Duration::from_secs(u64::from(seq));
++        s.record_control_ping(now, &[4, 0, 0, 0, 0, 0, 0, 0]);
++        s.tick_link_rate(now, Duration::from_millis(10));
++        for _ in 0..24 {
++            s.note_parity_frame(&wire, bytes, count, count as u64 * 1088, true);
++        }
++        s.record_fec_report_at(
++            &FecReport {
++                seq,
++                data_shards: 300,
++                interval_ms: 1000,
++                ..Default::default()
++            }
++            .encode(),
++            now,
++        )
++        .unwrap();
++    }
++    assert_eq!(s.encoder_bitrate(false), base + 30);
++    s.new_network_path();
++    assert_eq!(s.encoder_bitrate(false), base);
++}
+diff --git a/rust/core/session/tests/config_validation.rs b/rust/core/session/tests/config_validation.rs
+index b6ad27d..324b7bd 100644
+--- a/rust/core/session/tests/config_validation.rs
++++ b/rust/core/session/tests/config_validation.rs
+@@ -346,7 +346,13 @@ fn virtual_display_refresh_and_hdr_request_integrate_across_policies() {
+ #[test]
+ fn stream_preset_saves_only_a_preset_name_and_clears_with_null() {
+     let mut config = Config::default();
+-    for value in ["lowest_latency", "balanced", "reference", "Reference"] {
++    for value in [
++        "lowest_latency",
++        "balanced",
++        "amd_optimized",
++        "reference",
++        "Reference",
++    ] {
+         change(&mut config, "stream_preset", value).unwrap();
+         assert_eq!(config.get("stream_preset", ""), value);
+     }
+diff --git a/rust/host/stream/src/stream.rs b/rust/host/stream/src/stream.rs
+index 78f413e..b7d7402 100644
+--- a/rust/host/stream/src/stream.rs
++++ b/rust/host/stream/src/stream.rs
+@@ -500,6 +500,15 @@ fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
+     let choice = butterpollo_media_policy::extensions::fec_choice(&s.launch.options)?;
+     let maximum = butterpollo_config::config::FEC_MAX_PERCENTAGE;
+     let start = s.configure_fec_choice(choice, fec_ceiling, maximum);
++    let reuse = choice == butterpollo_media_policy::extensions::FecChoice::Auto
++        && butterpollo_media_policy::stream_preset::selected(c).id == "amd_optimized"
++        && s.config.codec != 3;
++    let limit = max_bitrate_kbps(s, c);
++    s.configure_parity_credit(if reuse {
++        if limit == 0 { 500_000 } else { limit }
++    } else {
++        0
++    });
+     if choice != butterpollo_media_policy::extensions::FecChoice::Host {
+         tracing::info!(
+             client = %s.launch.client.name,
+diff --git a/rust/host/stream/src/video_send/transport.rs b/rust/host/stream/src/video_send/transport.rs
+index a828698..fe7a481 100644
+--- a/rust/host/stream/src/video_send/transport.rs
++++ b/rust/host/stream/src/video_send/transport.rs
+@@ -566,6 +566,21 @@ impl Transport<'_> {
+         s.record_link_sent(frame.wire_frame, link_packets, link_bytes);
+         let non_route_unrecoverable = lost.unrecoverable();
+         let unrecoverable = non_route_unrecoverable || frame_drops.route_unavailable > 0;
++        if s.parity_credit_enabled() {
++            if unrecoverable || abandoned != 0 || frame_drops.dropped != 0 {
++                s.clear_parity_credit();
++            } else {
++                let eligible =
++                    frame.whole && !frame.idr && !frame.after_invalidation && !frame.fec_limited;
++                s.note_parity_frame(
++                    &frame.packetizer,
++                    frame.payload_bytes,
++                    packet_count,
++                    link_bytes,
++                    eligible,
++                );
++            }
++        }
+         recovery::finish_frame_drops(
+             s,
+             &mut self.send_loss,
+diff --git a/rust/web/SettingsHome.test.mjs b/rust/web/SettingsHome.test.mjs
+index b58eb80..b5407e3 100644
+--- a/rust/web/SettingsHome.test.mjs
++++ b/rust/web/SettingsHome.test.mjs
+@@ -87,7 +87,7 @@ test('the stream preset reads as a trade-off on the home, with plain outcomes',
+   const preset = onHome(settings.get('stream_preset'), 'balanced');
+   assert.match(preset.description, /latency and picture quality/);
+   assert.doesNotMatch(preset.description, /encoder settings|\bbelow\b/);
+-  assert.deepEqual(preset.control.options.map(option => option.label), ['Lowest latency', 'Balanced (recommended)', 'Reference quality']);
++  assert.deepEqual(preset.control.options.map(option => option.label), ['Lowest latency', 'Balanced (recommended)', 'AMD optimized', 'Reference quality']);
+   assert.equal(presetOutcome('balanced'), 'Default balance of low latency and crisp picture quality.');
+   assert.equal(presetOutcome('lowest_latency'), 'Prioritizes lowest encoding delay at the cost of some picture quality.');
+   assert.equal(presetOutcome('reference'),
+diff --git a/rust/web/StreamPresets.test.mjs b/rust/web/StreamPresets.test.mjs
+index c950112..ee8d41d 100644
+--- a/rust/web/StreamPresets.test.mjs
++++ b/rust/web/StreamPresets.test.mjs
+@@ -25,8 +25,8 @@ function shown(stored = {}, edits = {}) {
+ 
+ test('the selector offers the three presets of the host table, Balanced by default', () => {
+   const setting = settings.get('stream_preset');
+-  assert.deepEqual(setting.control.options.map((option) => option.value), ['lowest_latency', 'balanced', 'reference']);
+-  assert.deepEqual(setting.control.options.map((option) => option.label), ['Lowest latency', 'Balanced', 'Reference quality']);
++  assert.deepEqual(setting.control.options.map((option) => option.value), ['lowest_latency', 'balanced', 'amd_optimized', 'reference']);
++  assert.deepEqual(setting.control.options.map((option) => option.label), ['Lowest latency', 'Balanced', 'AMD optimized', 'Reference quality']);
+   assert.equal(setting.default, 'balanced');
+   assert.equal(setting.advanced, false);
+   const html = render(SettingControl, {
+@@ -88,6 +88,10 @@ test('each preset sets the NVENC counterparts of the AMF settings it sets', () =
+   // Every AMF setting a preset fills has an NVENC one beside it.
+   for (const preset of table.presets) {
+     const keys = Object.keys(preset.settings);
++    if (preset.id === 'amd_optimized') {
++      assert.deepEqual(keys.sort(), ['amd_quality']);
++      continue;
++    }
+     const nvenc = keys.filter(key => key.startsWith('nvenc_'));
+     assert.equal(nvenc.length, keys.filter(key => key.startsWith('amd_')).length, preset.id);
+   }
+@@ -163,7 +167,7 @@ test('the console reads preset names as the host does, quotes included', () => {
+ test('a stored name the host cannot read is shown as an error, not as Balanced', () => {
+   for (const [value, shownAs] of [['fastest', 'fastest'], ['"fastest"', '"fastest"'], [3, '3'], [true, 'true']]) {
+     const notice = presets.presetNotice(value);
+-    assert.match(notice, new RegExp(`^Saved stream preset ${shownAs} is not one of Lowest latency, Balanced, Reference quality`), String(value));
++    assert.match(notice, new RegExp(`^Saved stream preset ${shownAs} is not one of Lowest latency, Balanced, AMD optimized, Reference quality`), String(value));
+     assert.match(notice, /uses Balanced/);
+   }
+   for (const value of [undefined, null, '', '   ', '""']) assert.equal(presets.presetNotice(value), null, String(value));
+diff --git a/rust/web/src/lib/schema/main.ts b/rust/web/src/lib/schema/main.ts
+index 1c8779a..9d2fd1e 100644
+--- a/rust/web/src/lib/schema/main.ts
++++ b/rust/web/src/lib/schema/main.ts
+@@ -89,6 +89,8 @@ export function presetOutcome(id: string): string | undefined {
+   switch (id) {
+     case 'lowest_latency':
+       return 'Prioritizes lowest encoding delay at the cost of some picture quality.';
++    case 'amd_optimized':
++      return 'Balanced AMD encoding and adaptive parity reuse on stable links.';
+     case 'reference':
+       return 'Removes the keyframe size limit for fast, stable networks; uses more bandwidth on packet loss.';
+     case 'balanced':
+diff --git a/rust/web/src/lib/stream_presets.json b/rust/web/src/lib/stream_presets.json
+index d84e058..02f256c 100644
+--- a/rust/web/src/lib/stream_presets.json
++++ b/rust/web/src/lib/stream_presets.json
+@@ -26,6 +26,15 @@
+       "settings": {},
+       "evidence": {}
+     },
++    {
++      "id": "amd_optimized",
++      "label": "AMD optimized",
++      "description": "AMF balanced encoding with low-latency frame handling. With automatic client FEC, verified parity savings can fund picture detail on a stable link.",
++      "settings": {"amd_quality": "balanced"},
++      "evidence": {
++        "amd_quality": "Experimental balanced AMF choice; see rust/PERFORMANCE.md for measured speed and quality tradeoffs on other Radeon hardware."
++      }
++    },
+     {
+       "id": "reference",
+       "label": "Reference quality",

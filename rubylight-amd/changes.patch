@@ -82,7 +82,7 @@ index d84e058..02f256c 100644
        "id": "reference",
        "label": "Reference quality",
 diff --git a/rust/core/session/src/config_ext.rs b/rust/core/session/src/config_ext.rs
-index cce090f..299e1d6 100644
+index 8aa712e..8ca0eef 100644
 --- a/rust/core/session/src/config_ext.rs
 +++ b/rust/core/session/src/config_ext.rs
 @@ -39,7 +39,7 @@ impl ConfigExt for Config {
@@ -92,8 +92,8 @@ index cce090f..299e1d6 100644
 -                bail!("stream_preset must be lowest_latency, balanced or reference");
 +                bail!("stream_preset must be lowest_latency, balanced, amd_optimized or reference");
              }
-             if changed(crate::nucleus::mode::KEY) {
-                 crate::nucleus::mode::parse(&next.values[crate::nucleus::mode::KEY])
+             if changed(crate::library::ROM_PROFILES_KEY) {
+                 crate::library::parse_rom_profiles(&next.values[crate::library::ROM_PROFILES_KEY])
 diff --git a/rust/core/session/src/session.rs b/rust/core/session/src/session.rs
 index 196119c..6e1d60c 100644
 --- a/rust/core/session/src/session.rs
@@ -451,7 +451,7 @@ index b6ad27d..324b7bd 100644
          assert_eq!(config.get("stream_preset", ""), value);
      }
 diff --git a/rust/host/stream/src/stream.rs b/rust/host/stream/src/stream.rs
-index 78f413e..b7d7402 100644
+index 3f9a26e..fda669e 100644
 --- a/rust/host/stream/src/stream.rs
 +++ b/rust/host/stream/src/stream.rs
 @@ -500,6 +500,15 @@ fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
@@ -471,10 +471,10 @@ index 78f413e..b7d7402 100644
          tracing::info!(
              client = %s.launch.client.name,
 diff --git a/rust/host/stream/src/video_send/transport.rs b/rust/host/stream/src/video_send/transport.rs
-index a828698..fe7a481 100644
+index ffa3e9e..bd450a2 100644
 --- a/rust/host/stream/src/video_send/transport.rs
 +++ b/rust/host/stream/src/video_send/transport.rs
-@@ -566,6 +566,21 @@ impl Transport<'_> {
+@@ -568,6 +568,21 @@ impl Transport<'_> {
          s.record_link_sent(frame.wire_frame, link_packets, link_bytes);
          let non_route_unrecoverable = lost.unrecoverable();
          let unrecoverable = non_route_unrecoverable || frame_drops.route_unavailable > 0;

@@ -188,10 +188,10 @@ index 62a469ab..7b9ffd62 100644
      /// Data shards of an average frame at the current bitrate: statistical
 diff --git a/rust/core/session/src/session/parity_credit.rs b/rust/core/session/src/session/parity_credit.rs
 new file mode 100644
-index 00000000..40ef9162
+index 00000000..431e5ad3
 --- /dev/null
 +++ b/rust/core/session/src/session/parity_credit.rs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,233 @@
 +//! Reuse part of verified parity savings after consecutive clean receiver reports.
 +use super::*;
 +use butterpollo_media_policy::{
@@ -255,7 +255,12 @@ index 00000000..40ef9162
 +}
 +
 +// Compare like-for-like frames. GF16 uses a different per-packet header and block layout.
-+fn reference_packets(wire: &VideoPacketizer, bytes: usize, header: usize, gf16: bool) -> Option<(usize, usize)> {
++fn reference_packets(
++    wire: &VideoPacketizer,
++    bytes: usize,
++    header: usize,
++    gf16: bool,
++) -> Option<(usize, usize)> {
 +    use butterpollo_media_policy::fec_gf16::{self, Gf16Fec};
 +    if gf16 {
 +        let useful = fec_gf16::slice_bytes(wire.packet_size)?;
@@ -264,7 +269,10 @@ index 00000000..40ef9162
 +        Some((blocks.iter().map(|b| b.data + b.parity).sum(), useful))
 +    } else {
 +        let plan = wire.conventional_plan_for_header(bytes, header);
-+        Some((plan.layout.iter().map(|(d,p)| d+p).sum(), wire.packet_size - 16))
++        Some((
++            plan.layout.iter().map(|(d, p)| d + p).sum(),
++            wire.packet_size - 16,
++        ))
 +    }
 +}
 +
@@ -296,8 +304,11 @@ index 00000000..40ef9162
 +        if eligible && packetizer.packet_size > 16 {
 +            let mut reference = packetizer.clone();
 +            reference.fec_percent = usize::from(self.config.launch_fec.min(80));
-+            let header = butterpollo_media_policy::pyrowave::frame_header_bytes(self.config.capture_timing);
-+            if let Some((baseline, useful)) = reference_packets(&reference, bytes, header, self.config.fec_gf16) {
++            let header =
++                butterpollo_media_policy::pyrowave::frame_header_bytes(self.config.capture_timing);
++            if let Some((baseline, useful)) =
++                reference_packets(&reference, bytes, header, self.config.fec_gf16)
++            {
 +                saved = (baseline as i64 - packets as i64) * useful as i64;
 +            }
 +        }
@@ -383,18 +394,32 @@ index 00000000..40ef9162
 +    #[test]
 +    fn reference_matches_packets_sent_for_both_headers_and_schemes() {
 +        let mut wire = VideoPacketizer {
-+            packet_size: 1024, fec_percent: 20, min_fec: 2,
-+            sequence: 0, frame: 0, iv_counter: 0, key: None,
++            packet_size: 1024,
++            fec_percent: 20,
++            min_fec: 2,
++            sequence: 0,
++            frame: 0,
++            iv_counter: 0,
++            key: None,
 +        };
 +        for gf16 in [false, true] {
-+            let scheme = if gf16 { FecScheme::Gf16 } else { FecScheme::Gf8 };
++            let scheme = if gf16 {
++                FecScheme::Gf16
++            } else {
++                FecScheme::Gf8
++            };
 +            for timing in [false, true] {
 +                let options = FrameOptions::default().with_capture_start(timing.then_some(123));
 +                let header = butterpollo_media_policy::pyrowave::frame_header_bytes(timing);
 +                for bytes in [988, 996, 1000, 10000, 218000] {
 +                    let payload = vec![0; bytes];
-+                    let packets = wire.encode_scheme_with_options(scheme, &payload, false, false, 0, 0, options).unwrap();
-+                    assert_eq!(reference_packets(&wire, bytes, header, gf16).unwrap().0, packets.len());
++                    let packets = wire
++                        .encode_scheme_with_options(scheme, &payload, false, false, 0, 0, options)
++                        .unwrap();
++                    assert_eq!(
++                        reference_packets(&wire, bytes, header, gf16).unwrap().0,
++                        packets.len()
++                    );
 +                }
 +            }
 +        }

@@ -1,7 +1,7 @@
 name: Rubylight AMD Windows installer
 on:
   push:
-    branches: [build/rubylight-7.4.1-amd]
+    branches: [build/rubylight-7.5.0-amd]
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: RamazanKara/Rubylight
-          ref: a8929e5800ee564d84e91bf26ace4742620996c0
+          ref: fb20ee4e6edeeb9f6aeba7647c6184e0c5442282
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -23,7 +23,7 @@ jobs:
       - name: Apply verified AMD patch
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = a8929e5800ee564d84e91bf26ace4742620996c0
+          test "$(git rev-parse HEAD)" = fb20ee4e6edeeb9f6aeba7647c6184e0c5442282
           git -C amd-build show HEAD:rubylight-amd/changes.patch > "$RUNNER_TEMP/amd.patch"
           git apply --cached --check "$RUNNER_TEMP/amd.patch"
           git apply --cached "$RUNNER_TEMP/amd.patch"
@@ -97,13 +97,13 @@ jobs:
         run: |
           $files = @(Get-ChildItem "$env:RUNNER_TEMP/butterpollo-rust-target/butterpollo-setup-*.exe")
           if ($files.Count -ne 1) { throw "Expected one setup executable" }
-          $dst = "$env:RUNNER_TEMP/Rubylight-7.4.1-AMD-Setup-x64.exe"
+          $dst = "$env:RUNNER_TEMP/Rubylight-7.5.0-AMD-Setup-x64.exe"
           Copy-Item $files[0].FullName $dst
           Get-FileHash $dst
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: Rubylight-7.4.1-AMD-Setup-x64
-          path: ${{ runner.temp }}/Rubylight-7.4.1-AMD-Setup-x64.exe
+          name: Rubylight-7.5.0-AMD-Setup-x64
+          path: ${{ runner.temp }}/Rubylight-7.5.0-AMD-Setup-x64.exe
           if-no-files-found: error
   tests:
     runs-on: windows-2022
@@ -111,7 +111,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: RamazanKara/Rubylight
-          ref: a8929e5800ee564d84e91bf26ace4742620996c0
+          ref: fb20ee4e6edeeb9f6aeba7647c6184e0c5442282
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -120,7 +120,7 @@ jobs:
       - name: Apply verified AMD patch
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = a8929e5800ee564d84e91bf26ace4742620996c0
+          test "$(git rev-parse HEAD)" = fb20ee4e6edeeb9f6aeba7647c6184e0c5442282
           git -C amd-build show HEAD:rubylight-amd/changes.patch > "$RUNNER_TEMP/amd.patch"
           git apply --cached --check "$RUNNER_TEMP/amd.patch"
           git apply --cached "$RUNNER_TEMP/amd.patch"

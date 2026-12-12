@@ -1,5 +1,5 @@
 diff --git a/rust/core/media-policy/src/link_rate/signal.rs b/rust/core/media-policy/src/link_rate/signal.rs
-index 98945f90..9ecc359f 100644
+index 4a8ccb02..5e3c24f0 100644
 --- a/rust/core/media-policy/src/link_rate/signal.rs
 +++ b/rust/core/media-policy/src/link_rate/signal.rs
 @@ -216,6 +216,15 @@ impl LinkRate {
@@ -62,7 +62,7 @@ index eb57c5f1..7011ae26 100644
          let nvenc = preset.settings.keys().filter(|k| k.starts_with("nvenc_"));
          assert_eq!(amd.count(), nvenc.count(), "{}", preset.id);
 diff --git a/rust/core/media-policy/src/stream_presets.json b/rust/core/media-policy/src/stream_presets.json
-index d84e0586..02f256c6 100644
+index 1b963930..92bc6d6c 100644
 --- a/rust/core/media-policy/src/stream_presets.json
 +++ b/rust/core/media-policy/src/stream_presets.json
 @@ -26,6 +26,15 @@
@@ -82,10 +82,10 @@ index d84e0586..02f256c6 100644
        "id": "reference",
        "label": "Reference quality",
 diff --git a/rust/core/session/src/config_ext.rs b/rust/core/session/src/config_ext.rs
-index 8aa712ee..8ca0eef9 100644
+index da65fd26..a10541b7 100644
 --- a/rust/core/session/src/config_ext.rs
 +++ b/rust/core/session/src/config_ext.rs
-@@ -39,7 +39,7 @@ impl ConfigExt for Config {
+@@ -205,7 +205,7 @@ impl ConfigExt for Config {
              if changed(stream_preset::SETTING)
                  && !stream_preset::valid(next.get(stream_preset::SETTING, ""))
              {
@@ -159,7 +159,7 @@ index fc5aeb7d..5aa56700 100644
      /// Writes the bitrate the link-rate or congestion controller wants: their cut, with
      /// the bitrate from before it as `full`, or that bitrate again (`fec_split_full`). The
 diff --git a/rust/core/session/src/session/fec.rs b/rust/core/session/src/session/fec.rs
-index 1d68e948..c2ef98d4 100644
+index a0fcd51c..4d99a129 100644
 --- a/rust/core/session/src/session/fec.rs
 +++ b/rust/core/session/src/session/fec.rs
 @@ -59,6 +59,7 @@ impl<P, A> Session<P, A> {
@@ -170,7 +170,7 @@ index 1d68e948..c2ef98d4 100644
                      self.report_keyframe_loss_for_epoch(latched, ignored, path_epoch);
                      if !route_abandoned && self.host_fec_on.load(Ordering::Acquire) {
                          let sent = self.stats.packets.load(Ordering::Relaxed);
-@@ -170,6 +171,7 @@ impl<P, A> Session<P, A> {
+@@ -173,6 +174,7 @@ impl<P, A> Session<P, A> {
      {
          let report = butterpollo_media_policy::statistical_fec::FecReport::decode(payload)
              .ok_or_else(|| format!("malformed ({} bytes)", payload.len()))?;
@@ -178,7 +178,7 @@ index 1d68e948..c2ef98d4 100644
          let (first, pending) = {
              let mut client = self.client_fec.lock().unwrap();
              let Some(fec) = client.as_mut() else {
-@@ -196,6 +198,7 @@ impl<P, A> Session<P, A> {
+@@ -199,6 +201,7 @@ impl<P, A> Session<P, A> {
          self.fec_percent.store(percent as u32, Ordering::Release);
          drop(client);
          self.follow_fec_report(first);
@@ -427,10 +427,10 @@ index 00000000..a584d125
 +    }
 +}
 diff --git a/rust/core/session/src/session/tests/fec.rs b/rust/core/session/src/session/tests/fec.rs
-index 8b2032bb..c98c301a 100644
+index 78ca0f0e..4b4dbdee 100644
 --- a/rust/core/session/src/session/tests/fec.rs
 +++ b/rust/core/session/src/session/tests/fec.rs
-@@ -589,3 +589,62 @@ fn ltr_ack_enabled_automatically_for_stock_moonlight_when_references_allowed() {
+@@ -610,3 +610,62 @@ fn ltr_ack_enabled_automatically_for_stock_moonlight_when_references_allowed() {
      );
      assert!(!pyrowave.ltr_ack_enabled());
  }
@@ -513,10 +513,10 @@ index bdc24616..3b44b783 100644
          assert_eq!(config.get("stream_preset", ""), value);
      }
 diff --git a/rust/host/stream/src/stream.rs b/rust/host/stream/src/stream.rs
-index e0af362b..514cb40b 100644
+index 1fee9e99..a6b08a34 100644
 --- a/rust/host/stream/src/stream.rs
 +++ b/rust/host/stream/src/stream.rs
-@@ -590,6 +590,15 @@ fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
+@@ -594,6 +594,15 @@ fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
      let choice = butterpollo_media_policy::extensions::fec_choice(&s.launch.options)?;
      let maximum = butterpollo_config::config::FEC_MAX_PERCENTAGE;
      let start = s.configure_fec_choice(choice, fec_ceiling, maximum);
@@ -533,10 +533,10 @@ index e0af362b..514cb40b 100644
          tracing::info!(
              client = %s.launch.client.name,
 diff --git a/rust/host/stream/src/video_send/transport.rs b/rust/host/stream/src/video_send/transport.rs
-index e7e04ada..ef83a1b1 100644
+index de8fbe19..6c071ffd 100644
 --- a/rust/host/stream/src/video_send/transport.rs
 +++ b/rust/host/stream/src/video_send/transport.rs
-@@ -593,6 +593,21 @@ impl Transport<'_> {
+@@ -619,6 +619,21 @@ impl Transport<'_> {
          s.record_link_sent(frame.wire_frame, link_packets, link_bytes);
          let non_route_unrecoverable = lost.unrecoverable();
          let unrecoverable = non_route_unrecoverable || frame_drops.route_unavailable > 0;
@@ -559,7 +559,7 @@ index e7e04ada..ef83a1b1 100644
              s,
              &mut self.send_loss,
 diff --git a/rust/web/SettingsHome.test.mjs b/rust/web/SettingsHome.test.mjs
-index b58eb80b..b5407e38 100644
+index 8343d33c..3e2afdca 100644
 --- a/rust/web/SettingsHome.test.mjs
 +++ b/rust/web/SettingsHome.test.mjs
 @@ -87,7 +87,7 @@ test('the stream preset reads as a trade-off on the home, with plain outcomes',
@@ -620,7 +620,7 @@ index 1c8779a8..9d2fd1e3 100644
        return 'Removes the keyframe size limit for fast, stable networks; uses more bandwidth on packet loss.';
      case 'balanced':
 diff --git a/rust/web/src/lib/stream_presets.json b/rust/web/src/lib/stream_presets.json
-index d84e0586..02f256c6 100644
+index 1b963930..92bc6d6c 100644
 --- a/rust/web/src/lib/stream_presets.json
 +++ b/rust/web/src/lib/stream_presets.json
 @@ -26,6 +26,15 @@

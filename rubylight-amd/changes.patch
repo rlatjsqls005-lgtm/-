@@ -1,8 +1,8 @@
 diff --git a/rust/core/media-policy/src/link_rate/signal.rs b/rust/core/media-policy/src/link_rate/signal.rs
-index 7e954bb7..d4294355 100644
+index 66d5af01..fc27aeaf 100644
 --- a/rust/core/media-policy/src/link_rate/signal.rs
 +++ b/rust/core/media-policy/src/link_rate/signal.rs
-@@ -217,6 +217,15 @@ impl LinkRate {
+@@ -327,6 +327,15 @@ impl LinkRate {
              .is_some_and(|at| now.saturating_duration_since(at) < PING_FRESH)
      }
  
@@ -95,7 +95,7 @@ index 50fe731e..21b4f421 100644
              if changed(crate::library::ROM_PROFILES_KEY) {
                  crate::library::parse_rom_profiles(&next.values[crate::library::ROM_PROFILES_KEY])
 diff --git a/rust/core/session/src/session.rs b/rust/core/session/src/session.rs
-index 20206513..a2976ddf 100644
+index 3e6e9eaf..f4ef2480 100644
 --- a/rust/core/session/src/session.rs
 +++ b/rust/core/session/src/session.rs
 @@ -19,6 +19,7 @@ mod hdr;
@@ -116,7 +116,7 @@ index 20206513..a2976ddf 100644
      fec_split_on: AtomicBool,
      fec_split: AtomicU32,
      /// The host's FEC share that is inside `bitrate`, which the split puts
-@@ -462,6 +466,9 @@ impl<P, A> Session<P, A> {
+@@ -476,6 +480,9 @@ impl<P, A> Session<P, A> {
              fec_revision: AtomicU64::new(1),
              last_fec_report_at: Default::default(),
              whole_payload_cache: Default::default(),
@@ -126,7 +126,7 @@ index 20206513..a2976ddf 100644
              fec_split_on: AtomicBool::new(false),
              fec_split: AtomicU32::new(0),
              fec_split_launch: AtomicU32::new(launch_share),
-@@ -607,6 +614,7 @@ impl<P, A> Session<P, A> {
+@@ -647,6 +654,7 @@ impl<P, A> Session<P, A> {
          {
              let mut loss = self.keyframe_loss.lock().unwrap();
              self.path_epoch.fetch_add(1, Ordering::AcqRel);
@@ -134,7 +134,7 @@ index 20206513..a2976ddf 100644
              let reports_losses = loss.reports_losses();
              *loss = butterpollo_media_policy::keyframe_loss::KeyframeLoss::new(loss.enabled());
              loss.set_reports_losses(reports_losses);
-@@ -764,7 +772,24 @@ impl<P, A> Session<P, A> {
+@@ -809,7 +817,24 @@ impl<P, A> Session<P, A> {
              full => full,
          };
          let budget = (u64::from(full) * 100 / (100 - launch)).min(u64::from(u32::MAX));
@@ -161,28 +161,28 @@ index 20206513..a2976ddf 100644
      /// Writes the bitrate the link-rate or congestion controller wants: their cut, with
      /// the bitrate from before it as `full`, or that bitrate again (`fec_split_full`). The
 diff --git a/rust/core/session/src/session/fec.rs b/rust/core/session/src/session/fec.rs
-index ceaea07f..719892ad 100644
+index 9af830a8..7fd3e1c7 100644
 --- a/rust/core/session/src/session/fec.rs
 +++ b/rust/core/session/src/session/fec.rs
-@@ -240,6 +240,7 @@ impl<P, A> Session<P, A> {
-                     let latched = loss.unrecoverable(frame, last_sent.unwrap(), period, now);
-                     let ignored = loss.take_ignored();
-                     drop(loss);
-+                    self.clear_parity_credit();
-                     self.report_keyframe_loss_for_epoch(latched, ignored, path_epoch);
-                     if !route_abandoned && self.host_fec_on.load(Ordering::Acquire) {
-                         let sent = self.stats.packets.load(Ordering::Relaxed);
-@@ -427,6 +428,7 @@ impl<P, A> Session<P, A> {
-         let report = butterpollo_media_policy::statistical_fec::FecReport::decode(payload)
-             .ok_or_else(|| format!("malformed ({} bytes)", payload.len()))?;
-         let _sync = self.fec_report_sync.lock().unwrap();
+@@ -263,6 +263,7 @@ impl<P, A> Session<P, A> {
+             }
+             self.link_status_parsed(&status, network_loss, keyframe, now);
+             if let Some((latched, ignored)) = outcome {
++                self.clear_parity_credit();
+                 self.report_keyframe_loss_for_epoch(latched, ignored, path_epoch);
+                 if self.host_fec_on.load(Ordering::Acquire) {
+                     let sent = self.stats.packets.load(Ordering::Relaxed);
+@@ -477,6 +478,7 @@ impl<P, A> Session<P, A> {
+             }
+             path.roamed = false;
+         }
 +        let epoch = self.path_epoch.load(Ordering::Acquire);
          let (first, pending) = {
              let mut client = self.client_fec.lock().unwrap();
              let Some(fec) = client.as_mut() else {
-@@ -463,6 +465,7 @@ impl<P, A> Session<P, A> {
+@@ -513,6 +515,7 @@ impl<P, A> Session<P, A> {
          self.fec_revision.fetch_add(1, Ordering::Release);
-         drop(_sync);
+         path.last_report = Some(report.seq);
          self.follow_fec_report(first);
 +        self.update_parity_credit(now, epoch, &report);
          Ok((report, true))
@@ -190,10 +190,10 @@ index ceaea07f..719892ad 100644
      /// Data shards of an average frame at the current bitrate: statistical
 diff --git a/rust/core/session/src/session/parity_credit.rs b/rust/core/session/src/session/parity_credit.rs
 new file mode 100644
-index 00000000..f794c1d7
+index 00000000..a9178b69
 --- /dev/null
 +++ b/rust/core/session/src/session/parity_credit.rs
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,236 @@
 +//! Reuse part of verified parity savings after consecutive clean receiver reports.
 +use super::*;
 +use butterpollo_media_policy::{
@@ -281,7 +281,8 @@ index 00000000..f794c1d7
 +impl<P, A> Session<P, A> {
 +    pub fn configure_parity_credit(&self, reference_fec: usize, limit: u32) {
 +        self.clear_parity_credit();
-+        self.parity_reference_fec.store(reference_fec.min(80) as u32, Ordering::Release);
++        self.parity_reference_fec
++            .store(reference_fec.min(80) as u32, Ordering::Release);
 +        self.parity_limit.store(limit, Ordering::Release);
 +    }
 +
@@ -430,12 +431,12 @@ index 00000000..f794c1d7
 +    }
 +}
 diff --git a/rust/core/session/src/session/tests/fec.rs b/rust/core/session/src/session/tests/fec.rs
-index 3be85b5e..56704caa 100644
+index 9b44eb61..dda4d170 100644
 --- a/rust/core/session/src/session/tests/fec.rs
 +++ b/rust/core/session/src/session/tests/fec.rs
-@@ -923,3 +923,62 @@ fn tick_fec_refreshes_split_on_feedback_timeout_without_holding_client_fec_durin
-     assert_eq!(s.fec_percent(), 20);
-     assert_eq!(s.encoder_bitrate(false), 10_000);
+@@ -1246,3 +1246,62 @@ fn statistical_fec_immediately_tracks_applied_including_fractional_frame_rates()
+         }
+     }
  }
 +
 +#[test]
@@ -516,10 +517,10 @@ index bdc24616..3b44b783 100644
          assert_eq!(config.get("stream_preset", ""), value);
      }
 diff --git a/rust/host/stream/src/stream.rs b/rust/host/stream/src/stream.rs
-index ef577cd1..9d11606b 100644
+index b82647c2..8f8bb6ba 100644
 --- a/rust/host/stream/src/stream.rs
 +++ b/rust/host/stream/src/stream.rs
-@@ -675,6 +675,15 @@ fn configure_video_fec_on_route(
+@@ -676,6 +676,18 @@ fn configure_video_fec_on_route(
              "wired lan fec default: measured wired client link, no explicit fec_percentage, ordinary frames below the configured share, recovery frames keep it"
          );
      }
@@ -527,19 +528,22 @@ index ef577cd1..9d11606b 100644
 +        && butterpollo_media_policy::stream_preset::selected(c).id == "amd_optimized"
 +        && s.config.codec != 3;
 +    let limit = max_bitrate_kbps(s, c);
-+    s.configure_parity_credit(start, if reuse {
-+        if limit == 0 { 500_000 } else { limit }
-+    } else {
-+        0
-+    });
++    s.configure_parity_credit(
++        start,
++        if reuse {
++            if limit == 0 { 500_000 } else { limit }
++        } else {
++            0
++        },
++    );
      if choice != butterpollo_media_policy::extensions::FecChoice::Host {
          tracing::info!(
              client = %s.launch.client.name,
 diff --git a/rust/host/stream/src/video_send/transport.rs b/rust/host/stream/src/video_send/transport.rs
-index a8c9ad2d..bc3f8810 100644
+index 3fad0c57..da44ed47 100644
 --- a/rust/host/stream/src/video_send/transport.rs
 +++ b/rust/host/stream/src/video_send/transport.rs
-@@ -727,6 +727,21 @@ impl Transport<'_> {
+@@ -731,6 +731,21 @@ impl Transport<'_> {
          s.record_link_sent(frame.wire_frame, link_packets, link_bytes);
          let non_route_unrecoverable = lost.unrecoverable();
          let unrecoverable = non_route_unrecoverable || frame_drops.route_unavailable > 0;
